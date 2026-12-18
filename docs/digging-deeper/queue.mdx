@@ -1,0 +1,564 @@
+---
+title: Queues
+sidebar_position: 10
+description: See how to process jobs in background with queues and workers in Athenna.
+---
+
+import Path from '@site/src/components/path'
+
+# Queues
+
+See how to process jobs in background with queues and workers in Athenna.
+
+## Introduction
+
+While building your application, you may have some tasks, such as
+sending an email or generating a report, that take too long to run
+during a typical HTTP request. Thankfully, Athenna allows you to
+easily create queued jobs that may be processed in the background.
+By moving time intensive tasks to a queue, your application can respond
+to requests with blazing speed and provide a better user experience.
+
+The `@athenna/queue` package provides a unified API across a variety of
+queue backends: an in-memory queue, a SQL database and Amazon SQS. You
+add jobs with the `Queue` facade and process them with workers, which
+are classes annotated with `@Worker()` that run in the background
+inside your application.
+
+## Installation
+
+First of all you need to install `@athenna/queue` package and configure
+it. Artisan provides a very simple command to install and configure the
+queue library in your project. Simply run the following:
+
+```bash
+node artisan install @athenna/queue
+```
+
+The queue configurer will ask if you are going to use the `database`
+driver and then do the following operations in your project:
+
+- Create the `jobs` table migration (only if you confirmed the `database` driver).
+- Create the `queue.ts` and `worker.ts` configuration files.
+- Add the `make:worker` command and the `worker` template in your `.athennarc.json` file.
+- Add the `QueueProvider` and `WorkerProvider` in your `.athennarc.json` file.
+
+## Configuration
+
+Athenna's queue services may be configured via your application's
+<Path father="config" child="queue.ts" /> configuration file. Each
+connection configured within this file is bound to a driver and may
+have its own queue, deadletter queue and retry options:
+
+```typescript title="Path.config('queue.ts')"
+import { Env } from '@athenna/config'
+
+export default {
+  default: Env('QUEUE_CONNECTION', 'memory'),
+
+  connections: {
+    memory: {
+      driver: 'memory',
+      queue: 'queue_name',
+      deadletter: 'deadletter_queue_name',
+      attempts: 3
+    },
+
+    aws_sqs: {
+      driver: 'aws_sqs',
+      queue: 'queue_name',
+      deadletter: 'deadletter_queue_name',
+      attempts: 3
+    },
+
+    database: {
+      driver: 'database',
+      table: 'jobs',
+      connection: 'postgres',
+      queue: 'queue_name',
+      deadletter: 'deadletter_queue_name',
+      attempts: 3
+    },
+
+    discard: {
+      driver: 'fake'
+    },
+
+    fake: {
+      driver: 'fake'
+    }
+  }
+}
+```
+
+### Available queue drivers
+
+Each connection is powered by a "driver". The driver determines how
+and where the jobs will be stored:
+
+| Driver name | Description                                                                 |
+|:------------|:----------------------------------------------------------------------------|
+| `memory`    | Jobs are stored in the memory of the process. Great for development.        |
+| `database`  | Jobs are stored in a table of a SQL database using `@athenna/database`.     |
+| `aws_sqs`   | Jobs are sent to an [Amazon SQS](https://aws.amazon.com/sqs) queue.         |
+| `fake`      | Nothing is stored. Useful for tests and to discard jobs (`discard` connection). |
+
+### Connection options
+
+The following options can be set in any connection of your
+<Path father="config" child="queue.ts" /> configuration file. Every
+time value is in **milliseconds**:
+
+| Option              | Default | Description                                                                                          |
+|:--------------------|:--------|:-----------------------------------------------------------------------------------------------------|
+| `driver`            | -       | The driver that will power the connection.                                                           |
+| `queue`             | -       | The default queue of the connection. For `aws_sqs`, the queue URL.                                   |
+| `deadletter`        | -       | The queue that receives the jobs that failed in all attempts. For `aws_sqs`, the queue URL.          |
+| `attempts`          | `1`     | How many times a job is processed before being sent to the deadletter queue.                         |
+| `backoff`           | `null`  | The delay between attempts: `{ type: 'fixed' \| 'exponential', delay: 1000, jitter: 1 }`.            |
+| `visibilityTimeout` | `30000` | How long a job stays reserved by a worker before it becomes available again.                         |
+| `workerInterval`    | `1000`  | How long a worker waits after handling a job before looking for the next one, and its first wait when it finds none. |
+| `workerIdleIntervalMs` | `5000` | The longest wait of an idle worker. Check [waiting for jobs](#waiting-for-jobs). Never below `workerInterval`. |
+| `workerTimeoutMs`   | `300000`| Max time a job can stay in the worker handler. When exceeded, the job fails. `0` disables it.         |
+| `workerLoopTimeoutMs` | `workerTimeoutMs` + `60000` | Max time one whole `process()` call can take, driver calls included. When exceeded, the loop moves on to its next tick. `0` disables it. |
+| `workerConcurrency` | `0`     | How many loops of the same worker run in parallel. `0` means a single loop.                          |
+
+The `database` driver also accepts the options below:
+
+| Option       | Default | Description                                                         |
+|:-------------|:--------|:--------------------------------------------------------------------|
+| `table`      | -       | The table where the jobs are stored.                                |
+| `connection` | -       | The `@athenna/database` connection that will be used.               |
+
+And the `aws_sqs` driver accepts the options below:
+
+| Option                      | Default                       | Description                                                             |
+|:----------------------------|:------------------------------|:------------------------------------------------------------------------|
+| `type`                      | `standard`                    | The type of your SQS queue, `standard` or `fifo`.                       |
+| `region`                    | `Env('AWS_REGION')`           | The AWS region of your queue.                                           |
+| `endpoint`                  | `Env('AWS_ENDPOINT')`         | A custom endpoint, useful to point the driver to LocalStack.            |
+| `awsAccessKeyId`            | `Env('AWS_ACCESS_KEY_ID')`    | The AWS access key ID.                                                  |
+| `awsSecretAccessKey`        | `Env('AWS_SECRET_ACCESS_KEY')`| The AWS secret access key.                                              |
+| `messageGroupId`            | `default`                     | The message group ID used in `fifo` queues.                             |
+| `dlqMessageGroupId`         | `dlq`                         | The message group ID used in `fifo` deadletter queues.                  |
+| `contentBasedDeduplication` | -                             | Set it when your `fifo` queue has content based deduplication enabled.  |
+
+### Database driver
+
+To use the `database` driver you need a table to store your jobs. If
+you confirmed the `database` driver while running the configurer, the
+migration below has been created in your `src/database/migrations`
+folder:
+
+```typescript
+import { BaseMigration, type DatabaseImpl } from '@athenna/database'
+
+export class CreateJobsTable extends BaseMigration {
+  public tableName = 'jobs'
+
+  public async up(db: DatabaseImpl) {
+    return db.createTable(this.tableName, builder => {
+      builder.increments('id')
+      builder.string('queue').notNullable().index()
+      builder.string('data').notNullable()
+      builder.tinyint('attempts').defaultTo(1).unsigned()
+      builder.integer('availableAt').nullable().unsigned()
+      builder.integer('reservedUntil').nullable().unsigned()
+      builder.integer('createdAt').nullable().unsigned()
+    })
+  }
+
+  public async down(db: DatabaseImpl) {
+    return db.dropTable(this.tableName)
+  }
+}
+```
+
+:::warning
+
+The `availableAt`, `reservedUntil` and `createdAt` columns store
+timestamps in milliseconds, like `Date.now()`. These numbers don't fit in
+an `integer` column of PostgreSQL or MySQL, so use `bigint` for them when
+your database is not SQLite:
+
+```typescript
+builder.bigint('availableAt').nullable().unsigned()
+builder.bigint('reservedUntil').nullable().unsigned()
+builder.bigint('createdAt').nullable().unsigned()
+```
+
+:::
+
+#### Taking jobs
+
+Each worker takes the next job with a single statement that also
+reserves it, so two workers never run the same job and each worker of a
+busy queue takes a different job:
+
+| Database   | Statement                                                                    | Minimum version |
+|:-----------|:-----------------------------------------------------------------------------|:----------------|
+| PostgreSQL | `UPDATE ... WHERE id = (SELECT ... FOR UPDATE SKIP LOCKED) RETURNING *`      | 9.5             |
+| MySQL      | `SELECT ... FOR UPDATE SKIP LOCKED` and `UPDATE`, in one transaction         | 8.0             |
+| SQLite     | `UPDATE ... WHERE id = (SELECT ...) RETURNING *`                             | 3.35            |
+
+A job whose reservation expired (`visibilityTimeout`) is taken like any
+other available job.
+
+### Waiting for jobs
+
+When a worker finds no job it waits `workerInterval`, then twice that on
+the next empty poll and so on, up to `workerIdleIntervalMs`. The wait ends
+as soon as a job becomes available, so an idle queue costs a few queries
+per `workerIdleIntervalMs` without making new jobs wait:
+
+- A job added by the same process wakes its workers at once, in every
+  driver. So does a job that this process delays, retries or puts back,
+  when it becomes available within `workerIdleIntervalMs`.
+- With the `database` driver on PostgreSQL, a job added by **another**
+  process wakes the workers too. Athenna sends a `NOTIFY` on the
+  `athenna_queue` channel in the same statement that stores the job, and
+  each process that runs workers keeps one connection of its own, outside
+  of the pool, that `LISTEN`s to it. That connection has TCP keepalive on
+  and reconnects by itself.
+- On MySQL and SQLite, and on PostgreSQL behind a pooler in transaction
+  mode (which doesn't keep a `LISTEN`), the jobs added by other processes
+  are found by the next poll, at most `workerIdleIntervalMs` later. The
+  same goes for jobs delayed further than `workerIdleIntervalMs`.
+
+The wait after a handled job is always `workerInterval`, so
+`workerInterval` still paces a worker that is draining a queue.
+
+The `aws_sqs` driver doesn't back off: each poll already waits up to 20
+seconds for a message (long polling).
+
+## Adding jobs
+
+You may use the `add()` method of the `Queue` facade to add a job to
+the default queue of your default connection. The job data can be any
+JSON serializable value:
+
+```typescript
+import { Queue } from '@athenna/queue'
+
+await Queue.add({ email: 'lenon@athenna.io' })
+```
+
+The `connection()` method may be used to add the job to a connection
+other than the default one, and the `queue()` method to add it to a
+queue other than the default one of the connection:
+
+```typescript
+await Queue.connection('aws_sqs').add({ email: 'lenon@athenna.io' })
+
+await Queue.connection('database').queue('mail').add({ email: 'lenon@athenna.io' })
+```
+
+If OpenTelemetry is enabled, Athenna automatically stores the trace
+context and the context values of the current operation together with
+the job, so the worker continues the same trace. Check the
+[tracing through queues](/docs/observability/distributed-tracing#tracing-through-queues)
+documentation section for more information.
+
+## Delayed jobs
+
+If you would like to specify that a job should not be immediately
+available for processing, you may use the `later()` method. Its first
+argument is the delay in **milliseconds** and the second one is the job
+data:
+
+```typescript
+import { Queue } from '@athenna/queue'
+import { Parser } from '@athenna/common'
+
+// available in 3 hours
+await Queue.later(3 * 60 * 60 * 1000, { conversationId: 1 })
+
+// the same, using the Parser helper
+await Queue.later(Parser.timeToMs('3h'), { conversationId: 1 })
+```
+
+You may also pass a `Date` to make the job available at an exact
+instant:
+
+```typescript
+await Queue.later(new Date('2026-10-20T16:00:00Z'), { conversationId: 1 })
+```
+
+`later()` works with the `connection()` and `queue()` methods exactly
+like `add()`:
+
+```typescript
+await Queue.connection('database').queue('follow_ups').later(5000, { conversationId: 1 })
+```
+
+The job is stored right away and no worker will receive it before its
+time. When the delay is `0`, negative or the `Date` is in the past, the
+job is available now, exactly like `add()`. Any other value, like `NaN`,
+`Infinity`, a string or an invalid `Date`, throws an exception with the
+`E_INVALID_JOB_DELAY_ERROR` code and nothing is added to the queue.
+
+:::info
+
+Laravel's `Queue::later()` receives the delay in **seconds**. Athenna
+receives it in **milliseconds**, the same unit used by every other time
+option of the queue, like `backoff.delay`, `workerInterval` and
+`visibilityTimeout`. There is no `laterOn()` method, use
+`Queue.queue('name').later()` instead.
+
+:::
+
+### Delayed jobs in each driver
+
+- `memory` and `database` drivers store the instant when the job becomes
+  available. Since workers look for jobs every `workerInterval`, the job
+  is processed in the first loop after its time. Delayed jobs are
+  counted by `length()` and `isEmpty()`.
+- `aws_sqs` driver sends the delay to SQS as the `DelaySeconds` of the
+  message, rounded up to the next second. SQS doesn't count delayed
+  messages in `length()` until they are available.
+- `fake` driver stores nothing, but still validates the delay.
+
+:::warning
+
+Amazon SQS has a maximum delay of **15 minutes** (900 seconds) per
+message. A longer delay throws an exception with the
+`E_SQS_MAX_DELAY_EXCEEDED_ERROR` code and the job is not sent, the
+delay is never silently reduced. SQS FIFO queues don't support a delay
+per message at all, so calling `later()` with a positive delay in a
+`fifo` connection throws an exception with the
+`E_FIFO_SQS_DELAY_NOT_SUPPORTED_ERROR` code. If your jobs need to wait
+longer than that, use the `database` driver for them.
+
+:::
+
+## Workers
+
+Workers are the classes that process the jobs of a connection. You may
+generate a new worker using the `make:worker` Artisan command:
+
+```bash
+node artisan make:worker MailWorker
+```
+
+The command creates the worker file and registers it inside the
+`workers` array of your `.athennarc.json` file:
+
+```typescript title="Path.workers('MailWorker.ts')"
+import { Worker, BaseWorker, type Context } from '@athenna/queue'
+
+@Worker()
+export class MailWorker extends BaseWorker {
+  public async handle(ctx: Context) {
+    //
+  }
+}
+```
+
+The `handle()` method is called for each job of the worker connection.
+The `ctx` argument has the following properties:
+
+| Property       | Description                                                            |
+|:---------------|:-----------------------------------------------------------------------|
+| `name`         | The name of the worker.                                                |
+| `connection`   | The queue connection of the worker.                                    |
+| `options`      | The custom connection options of the worker.                           |
+| `traceId`      | The trace ID of the job when OpenTelemetry is enabled.                 |
+| `job.id`       | The ID of the job, used to acknowledge it.                             |
+| `job.data`     | The data that was given to `add()` or `later()`.                       |
+| `job.attempts` | How many attempts are left after the current one.                      |
+
+### Worker options
+
+The `@Worker()` annotation accepts the following options:
+
+| Option        | Default                          | Description                                                       |
+|:--------------|:---------------------------------|:------------------------------------------------------------------|
+| `connection`  | `Config.get('queue.default')`    | The queue connection that the worker will process.                |
+| `name`        | The class name                   | The name of the worker.                                           |
+| `concurrency` | `workerConcurrency` or `1`       | How many jobs of this worker are processed in parallel.           |
+| `alias`       | `App/Queue/Workers/{name}`       | The alias used to register the worker in the service container.   |
+| `camelAlias`  | -                                | A camel case alias for the worker in the service container.       |
+| `type`        | `transient`                      | The registration type in the service container.                   |
+
+```typescript
+@Worker({ connection: 'database', concurrency: 3 })
+export class MailWorker extends BaseWorker {
+  // ...
+}
+```
+
+### Acknowledging jobs
+
+When your worker finishes a job, you must acknowledge it with the
+`ack()` method so it is removed from the queue. A job that is not
+acknowledged becomes available again after a short delay and will be
+processed one more time. The `BaseWorker` class gives you a `queue`
+property already bound to the connection of your worker:
+
+```typescript title="Path.workers('MailWorker.ts')"
+import { Mail } from '@athenna/mail'
+import { Worker, BaseWorker, type Context } from '@athenna/queue'
+
+@Worker({ connection: 'database' })
+export class MailWorker extends BaseWorker {
+  public async handle(ctx: Context) {
+    await Mail.from('support@athenna.io')
+      .to(ctx.job.data.email)
+      .content('<h1>Welcome!</h1>')
+      .send()
+
+    await this.queue.ack(ctx.job.id)
+  }
+}
+```
+
+If you are not extending `BaseWorker`, use the `Queue` facade:
+
+```typescript
+await Queue.connection('database').ack(ctx.job.id)
+```
+
+### Retries and deadletter
+
+When the `handle()` method throws, the exception is logged and the job
+is retried while it still has attempts left. The `backoff` option of
+the connection defines how long the job waits before the next attempt.
+When there are no attempts left, the job is removed from the queue and
+added to the `deadletter` queue of the connection:
+
+```typescript title="Path.config('queue.ts')"
+database: {
+  driver: 'database',
+  table: 'jobs',
+  connection: 'postgres',
+  queue: 'mail',
+  deadletter: 'mail_dlq',
+  attempts: 3,
+  backoff: {
+    type: 'exponential',
+    delay: 1000,
+    jitter: 1
+  }
+}
+```
+
+With the `fixed` type, every retry waits `delay` milliseconds. With the
+`exponential` type, the wait doubles on each retry. The real wait is a
+random value between the computed delay and the computed delay
+multiplied by `jitter`, so use `jitter: 1` for no randomness.
+
+The same happens when a job stays longer than `workerTimeoutMs` inside
+the `handle()` method. The job fails with an exception with the
+`E_WORKER_TIMEOUT_ERROR` code, so a stuck job never blocks the next
+ones.
+
+`workerTimeoutMs` only covers your handler. The driver also waits on its
+own calls, like the queries the `database` driver runs to find, reserve
+and acknowledge a job. If one of them never returns, `workerLoopTimeoutMs`
+gives up on that `process()` call with an exception with the
+`E_WORKER_LOOP_TIMEOUT_ERROR` code, and the worker keeps looking for the
+next job. A job reserved by the abandoned call becomes available again
+after its `visibilityTimeout`.
+
+The usual reason for a query that never returns is a database host that
+went away without closing its connections, like a crash or a failover.
+For Postgres, turn on TCP keepalive in your connection, so the query
+fails in a few seconds and its connection goes back to the pool:
+
+```typescript title="Path.config('database.ts')"
+postgres: {
+  driver: 'postgres',
+  connection: {
+    host: Env('DB_HOST', 'localhost'),
+    port: Env('DB_PORT', 5432),
+    user: Env('DB_USERNAME', 'root'),
+    password: Env('DB_PASSWORD', 'root'),
+    database: Env('DB_DATABASE', 'athenna'),
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10_000
+  }
+}
+```
+
+### Running workers
+
+Workers run inside the worker application. Ignite it in your
+<Path father="bin" child="main.ts" /> file, together with your other
+applications:
+
+```typescript title="Path.bin('main.ts')"
+import { Ignite } from '@athenna/core'
+
+const ignite = await new Ignite().load(import.meta.url)
+
+await ignite.worker()
+await ignite.httpServer()
+```
+
+The worker application registers all the workers of the `workers`
+array of your `.athennarc.json` file and starts them. Each worker looks
+for a new job every `workerInterval` milliseconds.
+
+## Processing jobs manually
+
+Besides workers, the `Queue` facade has the methods below to manage the
+jobs of a queue by yourself:
+
+```typescript
+await Queue.process(async job => {
+  console.log(job.data)
+
+  await Queue.ack(job.id)
+})
+```
+
+| Method          | Description                                                                         |
+|:----------------|:------------------------------------------------------------------------------------|
+| `process(fn, options?)` | Process the next available job with `fn`, retrying or deadlettering it on failure. Resolves `true` when a job was processed. With `{ queues: ['a', 'b'] }` the `memory` and `database` drivers take the oldest available job of all those queues, and `job.queue` tells which one. |
+| `pop()`         | Remove the next available job from the queue and return it.                         |
+| `peek()`        | Return the next available job without removing it (not supported by `aws_sqs`).    |
+| `ack(id)`       | Acknowledge the job, removing it from the queue.                                    |
+| `length()`      | Return how many jobs are in the queue.                                              |
+| `isEmpty()`     | Verify if the queue is empty.                                                       |
+| `truncate()`    | Delete all the jobs of the queue.                                                   |
+
+## Testing
+
+The `fake` driver doesn't store anything, so your tests never touch a
+database or AWS. Select it as the default connection in your
+`.env.test` file:
+
+```dotenv title=".env.test"
+QUEUE_CONNECTION=fake
+```
+
+Every connection that uses the `fake` driver shares the same
+`FakeDriver` class, so you can spy on it to assert the jobs your code
+added. Take a look at the
+[mocking documentation section](/docs/testing/mocking) for more
+information:
+
+```typescript
+import { Parser } from '@athenna/common'
+import { FakeDriver } from '@athenna/queue'
+import { Test, Mock, AfterEach, type Context } from '@athenna/test'
+
+export default class FollowUpServiceTest {
+  @AfterEach()
+  public afterEach() {
+    Mock.restoreAll()
+  }
+
+  @Test()
+  public async shouldScheduleTheFollowUpCheck({ assert }: Context) {
+    const later = Mock.spy(FakeDriver, 'later')
+
+    await new FollowUpService().schedule(1)
+
+    assert.calledWith(later, Parser.timeToMs('3h'), { conversationId: 1 })
+  }
+}
+```
+
+`FakeDriver.later()` still validates the delay, so an invalid delay
+fails your test the same way it would fail your application.

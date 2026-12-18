@@ -1,0 +1,569 @@
+---
+title: Events
+sidebar_position: 11
+description: See how to emit events and run queued listeners, with delays, in Athenna.
+---
+
+import Path from '@site/src/components/path'
+
+# Events
+
+See how to emit events and run queued listeners, with delays, in Athenna.
+
+## Introduction
+
+Events let you subscribe to and listen for things that happen in your
+application. A single event can have many listeners that do not
+depend on each other. For example, when a customer sends a message you
+may want to notify the team, review the conversation in 10 minutes and
+check whether a follow-up is needed in 1 hour. Rather than coupling all
+of that to the code that saves the message, you emit a
+`message:created` event and each listener does its own job.
+
+In Athenna every listener is a **queued listener**. When you emit an
+event, one job per listener is stored in a queue of
+[`@athenna/queue`](/docs/digging-deeper/queue), and a consumer running
+inside your application processes it in the background. That is why an
+event survives a restart of your application, is retried when a
+listener fails and can be **delayed** to run minutes, hours or days
+later.
+
+## Installation
+
+Install `@athenna/event` and `@athenna/queue`, the queue library that
+stores the emitted events:
+
+```bash
+npm install @athenna/event @athenna/queue
+```
+
+Then add the providers, the `make:listener` command, the `listener`
+template and the `events` options to your `.athennarc.json` file:
+
+```json title=".athennarc.json"
+{
+  "providers": [
+    "@athenna/queue/providers/QueueProvider",
+    "@athenna/event/providers/EventProvider"
+  ],
+  "commands": {
+    "make:listener": "@athenna/event/commands/MakeListenerCommand"
+  },
+  "templates": {
+    "listener": "node_modules/@athenna/event/templates/listener.edge"
+  },
+  "events": {
+    "path": "#src/events",
+    "listeners": []
+  }
+}
+```
+
+| Option              | Description                                                                         |
+|:--------------------|:------------------------------------------------------------------------------------|
+| `events.path`       | The file where you register your listeners. It is imported when the app boots.      |
+| `events.listeners`  | The listener classes that are registered in the service container when the app boots. |
+
+## Configuration
+
+The event options live in the <Path father="config" child="event.ts" />
+configuration file:
+
+```typescript title="Path.config('event.ts')"
+import { Parser } from '@athenna/common'
+
+export default {
+  store: 'database',
+  orphanGraceMs: Parser.timeToMs('1h'),
+
+  otel: {
+    contextEnabled: true,
+    contextBindings: []
+  }
+}
+```
+
+| Option                 | Default | Description                                                                                      |
+|:-----------------------|:--------|:-------------------------------------------------------------------------------------------------|
+| `store`                | -       | The queue connection, of your <Path father="config" child="queue.ts" /> file, that stores the events. |
+| `orphanGraceMs`        | `1h`    | How long the job of a listener that nobody has waits before going to the deadletter queue. `0` disables it. Check [orphaned jobs](#orphaned-jobs). |
+| `otel.contextEnabled`  | `true`  | Create an OpenTelemetry context for each listener execution. Check the [context documentation](/docs/observability/context). |
+| `otel.contextBindings` | `[]`    | The values bound to the context of each listener execution.                                      |
+
+The `store` connection works with every queue driver, but use the
+`database` driver in production: the `memory` driver loses the events
+when your application stops and the `aws_sqs` driver can't delay a job
+for longer than 15 minutes.
+
+## Defining listeners
+
+You may generate a new listener using the `make:listener` Artisan
+command:
+
+```bash
+node artisan make:listener SendWelcomeEmailListener
+```
+
+The command creates the listener file and registers it inside the
+`events.listeners` array of your `.athennarc.json` file:
+
+```typescript title="Path.listeners('SendWelcomeEmailListener.ts')"
+import { Listener, type Context } from '@athenna/event'
+
+type EventData = {
+  email: string
+}
+
+@Listener()
+export class SendWelcomeEmailListener {
+  public async handle(ctx: Context<EventData>) {
+    //
+  }
+}
+```
+
+The `handle()` method is called each time the event is emitted. The
+`ctx` argument has the following properties:
+
+| Property     | Description                                                              |
+|:-------------|:-------------------------------------------------------------------------|
+| `event`      | The name of the event.                                                   |
+| `data`       | The data given to `emit()`.                                              |
+| `emittedAt`  | The timestamp, in milliseconds, of the emission.                         |
+| `dueAt`      | The timestamp when the listener was due to run. Equals `emittedAt` without delay. |
+| `jobId`      | The ID of the job of the listener in the queue.                          |
+| `listenerId` | The ID of the listener.                                                  |
+| `attempts`   | How many attempts are left after the current one.                        |
+
+### Listener options
+
+The `@Listener()` annotation accepts the following options:
+
+| Option       | Default                      | Description                                                         |
+|:-------------|:-----------------------------|:--------------------------------------------------------------------|
+| `delay`      | -                            | Delay the listener. Check [delayed listeners](#delayed-listeners).  |
+| `connection` | The `store` connection       | The queue connection of the listener jobs. Check [customizing the connection and queue](#customizing-the-connection-and-queue). |
+| `queue`      | `{connectionQueue}:{name}`   | The queue of the listener jobs.                                     |
+| `alias`      | `App/Listeners/{name}`       | The alias used to register the listener in the service container.   |
+| `camelAlias` | The class name               | A camel case alias for the listener in the service container.       |
+| `type`       | `transient`                  | The registration type in the service container.                     |
+
+## Registering listeners
+
+Register your listeners in the file defined in the `events.path` option
+of your `.athennarc.json` file. Give `Event.on()` the name of the event
+and the name of the listener class, or a closure:
+
+```typescript title="Path.src('events.ts')"
+import { Event } from '@athenna/event'
+
+Event.on('user:created', 'SendWelcomeEmailListener')
+Event.on('user:created', 'NotifyTeamListener')
+
+Event.on('user:created', ctx => {
+  console.log(ctx.data)
+})
+```
+
+An event may have as many listeners as you need. The `Event.onAny()`
+method registers a listener that runs for every event:
+
+```typescript
+Event.onAny(ctx => console.log(ctx.event))
+```
+
+The `Event.on()` method returns the listener, which you may use to
+remove it:
+
+```typescript
+const listener = Event.on('user:created', ctx => {})
+
+listener.remove()
+```
+
+## Emitting events
+
+Use the `emit()` method of the `Event` facade to emit an event with
+its data. The data can be any JSON serializable value:
+
+```typescript
+import { Event } from '@athenna/event'
+
+await Event.emit('user:created', { id: 1, email: 'lenon@athenna.io' })
+```
+
+When `emit()` resolves, the job of each listener is stored in the
+queue. The listeners themselves run later, in the background, so a
+listener that fails never fails your `emit()` call.
+
+## Delayed listeners
+
+A listener may run some time after the event was emitted. Set the
+`delay` option of the `@Listener()` annotation, in **milliseconds**:
+
+```typescript title="Path.listeners('ReviewConversationListener.ts')"
+import { Parser } from '@athenna/common'
+import { Listener, type Context } from '@athenna/event'
+
+@Listener({ delay: Parser.timeToMs('10m') })
+export class ReviewConversationListener {
+  public async handle(ctx: Context) {
+    //
+  }
+}
+```
+
+The same option exists in `Event.on()`, for closures and to override
+the delay of a class:
+
+```typescript
+Event.on('message:created', ctx => {}, { delay: Parser.timeToMs('3m') })
+
+Event.on('message:created', 'ReviewConversationListener', { delay: 60000 })
+```
+
+The delay follows the same contract of
+[`Queue.later()`](/docs/digging-deeper/queue#delayed-jobs): a `number`
+is the delay in milliseconds from the emission and a `Date` is the
+exact instant. Under the hood, the job of a delayed listener is stored
+with `Queue.later()` instead of `Queue.add()`, so it sleeps in the queue
+and no consumer receives it before its time. A delay `<= 0`, a `Date`
+in the past or `null` runs the listener now. An invalid delay, like
+`NaN`, makes `emit()` throw an exception with the
+`E_INVALID_JOB_DELAY_ERROR` code.
+
+### Dynamic delays
+
+To compute the delay at emit time, define a `withDelay()` method in
+your listener. It receives the emit context, with `event`, `data`,
+`emittedAt` and `listenerId`, and returns a `number`, a `Date` or
+`null`:
+
+```typescript title="Path.listeners('SendReminderListener.ts')"
+import { Listener, type Context, type EmitContext } from '@athenna/event'
+
+@Listener()
+export class SendReminderListener {
+  public withDelay(ctx: EmitContext<{ startsAt: string }>) {
+    const startsAt = new Date(ctx.data.startsAt)
+
+    // one day before the appointment
+    return new Date(startsAt.getTime() - 24 * 60 * 60 * 1000)
+  }
+
+  public async handle(ctx: Context) {
+    //
+  }
+}
+```
+
+The emit context is not the `Context` of `handle()`: the job doesn't
+exist yet, so there is no `jobId` or `attempts`. For closures, give a
+function to the `delay` option:
+
+```typescript
+Event.on('appointment:created', ctx => {}, {
+  delay: ctx => new Date(ctx.data.startsAt)
+})
+```
+
+:::warning
+
+A delayed listener runs minutes or days after the event, so the data
+of the event may be stale by then: the customer may have answered,
+the appointment may be cancelled. Store ids in the event data and
+**re-read the state** in `handle()` before acting.
+
+:::
+
+## Customizing the connection and queue
+
+By default the jobs of every listener are stored in the `store`
+connection. A listener that takes minutes, like one that calls an LLM,
+delays the cheap listeners of the same connection, because each
+consumer loop processes one job at a time. Give it a connection of its
+own with the `connection` option:
+
+```typescript title="Path.listeners('ClassifyTopicsListener.ts')"
+@Listener({ connection: 'events_llm' })
+export class ClassifyTopicsListener {
+  public async handle(ctx: Context) {
+    //
+  }
+}
+```
+
+Each connection used by a listener gets its own consumer, which honors
+the `workerInterval` and `workerConcurrency` options of that connection
+in your <Path father="config" child="queue.ts" /> file:
+
+```typescript title="Path.config('queue.ts')"
+events_llm: {
+  driver: 'database',
+  table: 'jobs',
+  connection: 'postgres',
+  queue: 'events_llm',
+  deadletter: 'events_llm_dlq',
+  attempts: 3,
+  workerConcurrency: 3,
+  visibilityTimeout: Parser.timeToMs('15m'),
+  workerTimeoutMs: Parser.timeToMs('15m')
+}
+```
+
+The `queue` option defines the queue of the listener jobs. Like
+Laravel, you may also define the `viaConnection()` and `viaQueue()`
+methods:
+
+```typescript
+@Listener()
+export class ClassifyTopicsListener {
+  public viaConnection() {
+    return 'events_llm'
+  }
+
+  public viaQueue() {
+    return 'topics'
+  }
+
+  public async handle(ctx: Context) {
+    //
+  }
+}
+```
+
+When an option is defined in more than one place, the first one found
+in the order below wins:
+
+1. The `viaConnection()`, `viaQueue()` and `withDelay()` methods.
+2. The options given to `Event.on()`.
+3. The options of the `@Listener()` annotation.
+4. The `store` connection, the listener queue and no delay.
+
+A listener without `connection` follows the connection selected with
+`Event.store()`, which is the `store` option by default.
+
+:::info
+
+Like Laravel, `viaConnection()`, `viaQueue()` and `withDelay()` are
+called on an instance of your listener created **without running its
+constructor**, so they can't use the dependencies injected in it. This
+is what lets Athenna read them while your application boots, before
+your services are registered. Your listener class must be annotated
+with `@Listener()` and they must be methods of the class: an arrow
+function property, like `withDelay = ctx => 60000`, only exists in an
+instance and is never found.
+
+:::
+
+### One queue per listener
+
+In `memory` and `database` connections each listener has a queue of
+its own, named after the queue of the connection and the name of the
+listener, like `events:SendWelcomeEmailListener`. The consumer of a
+connection only pulls the queues of the listeners that your
+application has, so an instance never pulls the job of a listener it
+doesn't know, like the new listener of a newer version during a
+rolling deploy.
+
+Each consumer loop takes the next job of all those queues at once, with
+a single statement in a `database` connection, so the number of
+listeners doesn't change the number of queries. The oldest available job
+goes first, whatever listener it belongs to. When the loop finds no job
+it waits for one instead of polling every `workerInterval`, so an idle
+connection costs a few queries per `workerIdleIntervalMs` (check
+[waiting for jobs](/docs/digging-deeper/queue#waiting-for-jobs)). Set the
+`queue` option to the queue of the connection to make listeners share
+it.
+
+The queues of the `aws_sqs` driver are URLs of queues that must exist,
+so in `aws_sqs` connections all listeners share the queue of the
+connection, unless you set the `queue` option to the URL of another
+queue.
+
+:::tip
+
+Closures don't have a name, so their queue is named after the ID of
+the listener, a hash of the event name and of the closure source. Any
+change in the closure creates a new ID. Use listener classes, or set
+the `queue` option, for delayed listeners that must survive your
+deploys.
+
+:::
+
+## Conditionally queueing listeners
+
+To decide at emit time whether a listener should run at all, define
+a `shouldQueue()` method that receives the emit context. When it
+returns `false`, no job is stored for that listener:
+
+```typescript
+@Listener()
+export class RewardCustomerListener {
+  public shouldQueue(ctx: EmitContext<{ total: number }>) {
+    return ctx.data.total >= 500
+  }
+
+  public async handle(ctx: Context) {
+    //
+  }
+}
+```
+
+Different from `withDelay()`, `shouldQueue()` runs on an instance
+resolved from the service container, so it can use your services.
+
+## Retries and deadletter
+
+The jobs of a listener follow the `attempts`, `backoff`,
+`visibilityTimeout`, `workerTimeoutMs` and `deadletter` options of its
+connection. When `handle()` throws, the job is retried while it has
+attempts left, and then goes to the `deadletter` queue of the
+connection. Check the
+[retries and deadletter](/docs/digging-deeper/queue#retries-and-deadletter)
+documentation section for more information.
+
+## Orphaned jobs
+
+A job is orphaned when no instance of your application has its
+listener anymore: you renamed or removed the listener, or changed its
+`connection` or `queue`, while its job was waiting in the queue. With delayed listeners this happens often, since
+jobs wait for hours or days across your deploys.
+
+Athenna never runs nor deletes the job of a listener that your
+application doesn't have, because an instance running another version
+may have it. Instead:
+
+- An instance never pulls the queue of a listener that it doesn't have
+  (see [one queue per listener](#one-queue-per-listener)).
+- When an instance finds a job whose listener it doesn't have in a queue
+  that it pulls, it leaves the job there to be delivered again while the
+  job is inside the `orphanGraceMs` window, counted from the instant the
+  job was due. After that, the job goes to the `deadletter` queue of the
+  connection.
+- Each listener queue gets an **orphan check**, a small job stored in
+  the queue of the connection, which every consumer of the connection
+  pulls. It runs `orphanGraceMs` after the jobs of the listener were due.
+  When the instance that runs it doesn't have the listener anymore, the
+  jobs of that listener queue that are past the window go to the
+  `deadletter` queue. One check covers all the jobs of a queue due in the
+  same window, so they are not one per emit.
+
+So an orphaned job always ends in the deadletter queue, between one and
+two `orphanGraceMs` after it was due, and never loops in your queue. Set
+`orphanGraceMs` longer than your slowest deploy and than the backlog
+your consumers may have. A value of `0` disables both mechanisms, and
+the jobs of unknown listeners are delivered again forever.
+
+:::warning
+
+An orphan check runs in the consumers of the connection of the
+listener. If you remove the **last** listener of a connection while
+its jobs are waiting, nobody runs that connection anymore, so remove
+those jobs yourself. In `aws_sqs` connections there are no orphan
+checks: rely on the redrive policy of your SQS queue to send the
+messages that are received too many times to its deadletter queue.
+
+:::
+
+## Emitting after database transactions
+
+Athenna doesn't support emitting events after a database transaction
+commits, like the `ShouldQueueAfterCommit` interface of Laravel. An
+event emitted inside a transaction is stored right away, so its
+listeners may run before the transaction commits, or for a
+transaction that was rolled back. Emit the event after your
+transaction when you can, and write your listeners to **re-read the
+state** when they run. That also covers the rolled back case: the
+listener reads the database, finds nothing to do and returns.
+
+## Testing
+
+When testing code that emits events, you may want to assert which
+events were emitted without running the listeners. Call `Event.fake()`
+and `emit()` will record the events instead of storing them in the
+queue:
+
+```typescript
+import { Event } from '@athenna/event'
+import { Test, BeforeEach, AfterEach, type Context } from '@athenna/test'
+
+export default class MessageServiceTest {
+  @BeforeEach()
+  public beforeEach() {
+    Event.fake()
+  }
+
+  @AfterEach()
+  public afterEach() {
+    Event.unfake()
+  }
+
+  @Test()
+  public async shouldEmitTheMessageCreatedEvent({ assert }: Context) {
+    await new MessageService().create({ conversationId: 1, text: 'Hi' })
+
+    Event.assertEmitted('message:created')
+    Event.assertEmitted('message:created', data => data.conversationId === 1)
+    Event.assertEmittedTimes('message:created', 1)
+    Event.assertNotEmitted('message:deleted')
+  }
+}
+```
+
+The following methods are available while events are faked:
+
+| Method                                  | Description                                                              |
+|:----------------------------------------|:-------------------------------------------------------------------------|
+| `assertEmitted(event, predicate?)`      | Assert that the event was emitted, with data matching the predicate.     |
+| `assertNotEmitted(event, predicate?)`   | Assert that the event was not emitted, or not with matching data.        |
+| `assertEmittedTimes(event, times)`      | Assert that the event was emitted exactly `times` times.                 |
+| `assertNothingEmitted()`                | Assert that no event was emitted.                                        |
+| `assertListening(event, listener)`      | Assert that a listener, by name or closure, is registered for the event. |
+| `emitted(event, predicate?)`            | Return the recorded events with that name.                               |
+| `isFaked(event?)`                       | Verify if the events, or one event, are faked.                           |
+
+The predicate receives the data of each recorded event. The emit
+assertions throw when the event is not faked, so a negative assertion
+like `assertNotEmitted()` never passes just because nothing was
+recorded. To fake only some events and emit the others normally, give
+their names to `fake()`:
+
+```typescript
+Event.fake(['message:created'])
+```
+
+`assertListening()` works with or without the fake, and is useful to
+assert that your events file registers a listener:
+
+```typescript
+Event.assertListening('message:created', 'ReviewConversationListener')
+```
+
+Use `Event.unfake()` to stop faking events. Don't use
+`Event.restore()` for that: `restore()` is the method of every
+facade that restores its [mocks](/docs/testing/mocking#restoring-facades).
+
+### Testing listeners
+
+`Event.fake()` doesn't run the listeners. To test a listener, call its
+`handle()` method with a context, exactly like any other class:
+
+```typescript
+@Test()
+public async shouldScheduleTheFollowUp({ assert }: Context) {
+  const listener = new ReviewConversationListener()
+
+  await listener.handle({
+    event: 'message:created',
+    data: { conversationId: 1 },
+    emittedAt: Date.now(),
+    dueAt: Date.now(),
+    jobId: '1',
+    listenerId: '1',
+    attempts: 0
+  })
+
+  // assert what the listener did
+}
+```
