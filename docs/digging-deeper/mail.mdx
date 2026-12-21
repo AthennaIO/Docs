@@ -14,9 +14,9 @@ See how to send emails in Athenna.
 
 Sending email doesn't have to be complicated. Athenna provides a 
 clean, simple email API powered by the popular [nodemailer](https://nodemailer.com/)
-package.  Right now Athenna provide drivers for sending email via
-SMTP only, but in the future we will add support for Mailgun, 
-Mailtrap, Amazon SES, and sendmail.
+package. Right now Athenna provides drivers for sending email via
+SMTP and Amazon SES, but in the future we will add support for Mailgun, 
+Mailtrap, and sendmail.
 
 ## Installation
 
@@ -35,6 +35,8 @@ your project:
 - Create the `mail.ts` configuration file.
 - Add all mail providers in your `.athennarc.json` file.
 - Add mail environment variables to `.env`, `.env.test` and `.env.example`.
+- Install the `smtp-server` library, used by the `SmtpServer` facade to
+run a local SMTP server.
 
 ## Configuration
 
@@ -56,6 +58,7 @@ review this file to become familiar with its contents:
 | Driver name |           Website            |                                            Built with |
 |:------------|:----------------------------:|------------------------------------------------------:|
 | `smtp`      | https://nodemailer.com/smtp/ |[nodemailer](https://www.npmjs.com/package/nodemailer) |
+| `ses`       | https://aws.amazon.com/ses/  |[@aws-sdk/client-sesv2](https://www.npmjs.com/package/@aws-sdk/client-sesv2) |
 
 :::note
 
@@ -65,6 +68,35 @@ any operation when calling executors methods like `send()`, which is perfect to 
 within the [`Mock`](/docs/testing/mocking) class. For more information
 about the `FakeDriver`, take a look at the
 [mocking mail documentation section.](/docs/testing/mocking#mocking-mail)
+
+:::
+
+### Using Amazon SES
+
+The `ses` driver sends the message through the API of Amazon SES, 
+without SMTP. Set the region and the credentials of a user that has 
+the `ses:SendEmail` and `ses:SendRawEmail` permissions:
+
+```typescript title="Path.config('mail.ts')"
+ses: {
+  driver: 'ses',
+  region: Env('AWS_REGION', ''),
+  configurationSetName: Env('AWS_SES_CONFIGURATION_SET', ''),
+  credentials: {
+    accessKeyId: Env('AWS_ACCESS_KEY_ID', ''),
+    secretAccessKey: Env('AWS_SECRET_ACCESS_KEY', '')
+  }
+}
+```
+
+If the credentials are empty, the AWS SDK looks for them in its default 
+chain (environment, shared file or IAM role). The `configurationSetName`
+is optional: use it to receive the bounce and complaint events of SES.
+
+:::note
+
+While your AWS account is in the SES sandbox, you can only send 
+emails to verified addresses.
 
 :::
 
@@ -130,6 +162,20 @@ await Mail.mailer('my-mailer')
   .content('# Mail content', { type: 'markdown' }) 👈
   .send()
 ```
+
+The markdown is rendered to HTML by the [marked](https://www.npmjs.com/package/marked)
+library, and its source is sent as the text version of the mail. Install it
+before sending your first markdown:
+
+```bash
+npm install marked
+```
+
+:::tip
+
+If you also set an HTML content, the HTML is sent and the markdown is ignored.
+
+:::
 
 ### Using view template as content 
 
